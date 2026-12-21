@@ -21,6 +21,8 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
+#include "config_components.h"
+
 #include <linux/videodev2.h>
 #include <sys/ioctl.h>
 #include "libavutil/hwcontext.h"
@@ -30,11 +32,97 @@
 #include "libavcodec/avcodec.h"
 #include "codec_internal.h"
 #include "libavcodec/decode.h"
+#include "libavcodec/h2645_parse.h"
+#include "libavcodec/hevc/hevc.h"
+#include "libavcodec/hevc/ps.h"
+#include "libavcodec/hevc/sei.h"
 #include "libavcodec/hwconfig.h"
 
 #include "v4l2_context.h"
 #include "v4l2_m2m.h"
 #include "v4l2_fmt.h"
+
+#if CONFIG_HEVC_V4L2M2M_DECODER
+static void v4l2_export_vui(AVCodecContext *avctx, const H2645VUI *vui)
+{
+    if (vui->video_signal_type_present_flag)
+        avctx->color_range = vui->video_full_range_flag ? AVCOL_RANGE_JPEG :
+                                                          AVCOL_RANGE_MPEG;
+
+    if (vui->colour_description_present_flag) {
+        avctx->color_primaries = vui->colour_primaries;
+        avctx->color_trc       = vui->transfer_characteristics;
+        avctx->colorspace      = vui->matrix_coeffs;
+    }
+
+    if (vui->chroma_loc_info_present_flag && vui->chroma_sample_loc_type_top_field <= 5)
+        avctx->chroma_sample_location = vui->chroma_sample_loc_type_top_field + 1;
+}
+#endif
+
+/*
+ * Drivers do not tell the colours of a video, nor the limits of brightness that
+ * HDR was mastered for. Containers do not always have them either. They are in
+ * the stream, and do not change within it.
+ */
+static void v4l2_parse_headers(AVCodecContext *avctx, const AVPacket *avpkt)
+{
+#if CONFIG_HEVC_V4L2M2M_DECODER
+    V4L2m2mContext *s = ((V4L2m2mPriv*)avctx->priv_data)->context;
+    const H2645SEIAlternativeTransfer *transfer;
+    HEVCParamSets ps = { 0 };
+    H2645Packet pkt = { 0 };
+    HEVCSEI sei = { 0 };
+    int i;
+
+    if (avctx->codec_id != AV_CODEC_ID_HEVC || s->headers_parsed ||
+        !(avpkt->flags & AV_PKT_FLAG_KEY))
+        return;
+
+    s->headers_parsed = 1;
+    if (ff_h2645_packet_split(&pkt, avpkt->data, avpkt->size, avctx, 0,
+                              AV_CODEC_ID_HEVC, 0) >= 0) {
+        for (i = 0; i < pkt.nb_nals; i++) {
+            H2645NAL *nal = &pkt.nals[i];
+
+            if (nal->nuh_layer_id)
+                continue;
+
+            switch (nal->type) {
+            case HEVC_NAL_VPS:
+                ff_hevc_decode_nal_vps(&nal->gb, avctx, &ps);
+                break;
+            case HEVC_NAL_SPS:
+                ff_hevc_decode_nal_sps(&nal->gb, avctx, &ps, 0, 0);
+                break;
+            case HEVC_NAL_SEI_PREFIX:
+                ff_hevc_decode_nal_sei(&nal->gb, avctx, &sei, &ps, nal->type);
+                break;
+            }
+        }
+
+        for (i = 0; i < FF_ARRAY_ELEMS(ps.sps_list); i++) {
+            if (ps.sps_list[i]) {
+                v4l2_export_vui(avctx, &ps.sps_list[i]->vui.common);
+                break;
+            }
+        }
+
+        transfer = &sei.common.alternative_transfer;
+        if (transfer->present &&
+            av_color_transfer_name(transfer->preferred_transfer_characteristics) &&
+            transfer->preferred_transfer_characteristics != AVCOL_TRC_UNSPECIFIED)
+            avctx->color_trc = transfer->preferred_transfer_characteristics;
+
+        if (ff_h2645_sei_to_context(avctx, &sei.common) < 0)
+            av_log(avctx, AV_LOG_WARNING, "can't use the metadata of the stream\n");
+    }
+
+    ff_hevc_reset_sei(&sei);
+    ff_hevc_ps_uninit(&ps);
+    ff_h2645_packet_uninit(&pkt);
+#endif
+}
 
 /* Ask the user whether to pass frames on as they are, or to map them. */
 static int v4l2_choose_format(AVCodecContext *avctx, enum AVPixelFormat sw_format)
@@ -188,10 +276,22 @@ static int v4l2_prepare_decoder(V4L2m2mContext *s)
     return 0;
 }
 
+static int v4l2_dequeue_frame(AVCodecContext *avctx, AVFrame *frame, int timeout)
+{
+    V4L2m2mContext *s = ((V4L2m2mPriv*)avctx->priv_data)->context;
+    int ret;
+
+    ret = ff_v4l2_context_dequeue_frame(&s->capture, frame, timeout);
+    if (ret < 0)
+        return ret;
+
+    /* what is known about the stream as a whole */
+    return ff_decode_frame_props(avctx, frame);
+}
+
 static int v4l2_receive_frame(AVCodecContext *avctx, AVFrame *frame)
 {
     V4L2m2mContext *s = ((V4L2m2mPriv*)avctx->priv_data)->context;
-    V4L2Context *const capture = &s->capture;
     V4L2Context *const output = &s->output;
     int ret;
 
@@ -199,9 +299,11 @@ static int v4l2_receive_frame(AVCodecContext *avctx, AVFrame *frame)
         ret = ff_decode_get_packet(avctx, &s->buf_pkt);
         if (ret < 0) {
             if (ret == AVERROR(EAGAIN))
-                return ff_v4l2_context_dequeue_frame(capture, frame, 0);
+                return v4l2_dequeue_frame(avctx, frame, 0);
             else if (ret != AVERROR_EOF)
                 return ret;
+        } else {
+            v4l2_parse_headers(avctx, &s->buf_pkt);
         }
     }
 
@@ -227,7 +329,7 @@ static int v4l2_receive_frame(AVCodecContext *avctx, AVFrame *frame)
     }
 
 dequeue:
-    return ff_v4l2_context_dequeue_frame(capture, frame, -1);
+    return v4l2_dequeue_frame(avctx, frame, -1);
 fail:
     av_packet_unref(&s->buf_pkt);
     return ret;
@@ -314,6 +416,7 @@ static const AVCodecHWConfigInternal *const v4l2_m2m_hw_configs[] = {
         .hw_configs     = v4l2_m2m_hw_configs, \
         .p.capabilities = AV_CODEC_CAP_HARDWARE | AV_CODEC_CAP_DELAY | AV_CODEC_CAP_AVOID_PROBING, \
         .caps_internal  = FF_CODEC_CAP_NOT_INIT_THREADSAFE | \
+                          FF_CODEC_CAP_SETS_FRAME_PROPS | \
                           FF_CODEC_CAP_INIT_CLEANUP, \
         .p.wrapper_name = "v4l2m2m", \
     }

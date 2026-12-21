@@ -68,6 +68,9 @@ typedef struct V4L2m2mContext {
     AVBufferRef *device_ref;
     AVBufferRef *frames_ref;
 
+    /* the headers of the first keyframe have been looked at */
+    int headers_parsed;
+
     /* reference back to V4L2m2mPriv */
     void *priv;
 } V4L2m2mContext;
