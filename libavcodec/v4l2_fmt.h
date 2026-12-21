@@ -31,5 +31,7 @@
 enum AVPixelFormat ff_v4l2_format_v4l2_to_avfmt(uint32_t v4l2_fmt, enum AVCodecID avcodec);
 uint32_t ff_v4l2_format_avcodec_to_v4l2(enum AVCodecID avcodec);
 uint32_t ff_v4l2_format_avfmt_to_v4l2(enum AVPixelFormat avfmt);
+/* The nth V4L2 format of the same layout, 0 when there are no more */
+uint32_t ff_v4l2_format_avfmt_to_v4l2_nth(enum AVPixelFormat avfmt, int n);
 
 #endif /* AVCODEC_V4L2_FMT_H*/

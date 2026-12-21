@@ -26,6 +26,11 @@
 #include <search.h>
 #include "encode.h"
 #include "libavcodec/avcodec.h"
+#include "libavcodec/bsf.h"
+#include "libavutil/imgutils.h"
+#include "libavutil/mastering_display_metadata.h"
+#include "libavutil/mathematics.h"
+#include "libavutil/mem.h"
 #include "libavutil/pixdesc.h"
 #include "libavutil/pixfmt.h"
 #include "libavutil/opt.h"
@@ -171,6 +176,61 @@ static inline void v4l2_subscribe_eos_event(V4L2m2mContext *s)
                "the v4l2 driver does not support end of stream VIDIOC_SUBSCRIBE_EVENT\n");
 }
 
+/* HDR10 static metadata of the input, for the encoder to put in the stream */
+static void v4l2_set_hdr10(V4L2m2mContext *s)
+{
+    AVCodecContext *avctx = s->avctx;
+    const AVFrameSideData *sd;
+    struct v4l2_ext_control ctrl = { 0 };
+    struct v4l2_ext_controls ctrls = { .which = V4L2_CTRL_WHICH_CUR_VAL, .count = 1, .controls = &ctrl };
+
+    sd = av_frame_side_data_get(avctx->decoded_side_data, avctx->nb_decoded_side_data,
+                                AV_FRAME_DATA_MASTERING_DISPLAY_METADATA);
+    if (sd) {
+        const AVMasteringDisplayMetadata *mdm = (const AVMasteringDisplayMetadata *)sd->data;
+        struct v4l2_ctrl_hdr10_mastering_display m = { 0 };
+        /* The SEI's order is green, blue, red; FFmpeg's red, green, blue */
+        static const int order[3] = { 1, 2, 0 };
+        int i;
+
+        if (mdm->has_primaries) {
+            for (i = 0; i < 3; i++) {
+                m.display_primaries_x[i] = av_rescale(mdm->display_primaries[order[i]][0].num, 50000,
+                                                      mdm->display_primaries[order[i]][0].den);
+                m.display_primaries_y[i] = av_rescale(mdm->display_primaries[order[i]][1].num, 50000,
+                                                      mdm->display_primaries[order[i]][1].den);
+            }
+            m.white_point_x = av_rescale(mdm->white_point[0].num, 50000, mdm->white_point[0].den);
+            m.white_point_y = av_rescale(mdm->white_point[1].num, 50000, mdm->white_point[1].den);
+        }
+        if (mdm->has_luminance) {
+            m.max_display_mastering_luminance = av_rescale(mdm->max_luminance.num, 10000, mdm->max_luminance.den);
+            m.min_display_mastering_luminance = av_rescale(mdm->min_luminance.num, 10000, mdm->min_luminance.den);
+        }
+        ctrl.id = V4L2_CID_COLORIMETRY_HDR10_MASTERING_DISPLAY;
+        ctrl.size = sizeof(m);
+        ctrl.ptr = &m;
+        if (ioctl(s->fd, VIDIOC_S_EXT_CTRLS, &ctrls) < 0)
+            av_log(avctx, AV_LOG_WARNING, "Failed to set the mastering display metadata\n");
+    }
+
+    sd = av_frame_side_data_get(avctx->decoded_side_data, avctx->nb_decoded_side_data,
+                                AV_FRAME_DATA_CONTENT_LIGHT_LEVEL);
+    if (sd) {
+        const AVContentLightMetadata *clm = (const AVContentLightMetadata *)sd->data;
+        struct v4l2_ctrl_hdr10_cll_info cll = {
+            .max_content_light_level = FFMIN(clm->MaxCLL, UINT16_MAX),
+            .max_pic_average_light_level = FFMIN(clm->MaxFALL, UINT16_MAX),
+        };
+
+        ctrl.id = V4L2_CID_COLORIMETRY_HDR10_CLL_INFO;
+        ctrl.size = sizeof(cll);
+        ctrl.ptr = &cll;
+        if (ioctl(s->fd, VIDIOC_S_EXT_CTRLS, &ctrls) < 0)
+            av_log(avctx, AV_LOG_WARNING, "Failed to set the content light level\n");
+    }
+}
+
 static int v4l2_prepare_encoder(V4L2m2mContext *s)
 {
     AVCodecContext *avctx = s->avctx;
@@ -193,7 +253,8 @@ static int v4l2_prepare_encoder(V4L2m2mContext *s)
         v4l2_set_timeperframe(s, avctx->framerate.den, avctx->framerate.num);
 
     /* set ext ctrls */
-    v4l2_set_ext_ctrl(s, MPEG_CID(HEADER_MODE), MPEG_VIDEO(HEADER_MODE_SEPARATE), "header mode", 0);
+    /* Headers in front of the first frame, not in a packet of their own */
+    v4l2_set_ext_ctrl(s, MPEG_CID(HEADER_MODE), MPEG_VIDEO(HEADER_MODE_JOINED_WITH_1ST_FRAME), "header mode", 0);
     v4l2_set_ext_ctrl(s, MPEG_CID(BITRATE) , avctx->bit_rate, "bit rate", 1);
     v4l2_set_ext_ctrl(s, MPEG_CID(FRAME_RC_ENABLE), 1, "frame level rate control", 0);
     v4l2_set_ext_ctrl(s, MPEG_CID(GOP_SIZE), avctx->gop_size,"gop size", 1);
@@ -232,6 +293,17 @@ static int v4l2_prepare_encoder(V4L2m2mContext *s)
             v4l2_set_ext_ctrl(s, MPEG_CID(MPEG4_QPEL), 1, "qpel", 1);
         qmin = 1;
         qmax = 31;
+        break;
+    case AV_CODEC_ID_HEVC:
+        if (avctx->profile == AV_PROFILE_HEVC_MAIN)
+            v4l2_set_ext_ctrl(s, MPEG_CID(HEVC_PROFILE), MPEG_VIDEO(HEVC_PROFILE_MAIN), "hevc profile", 1);
+        else if (avctx->profile == AV_PROFILE_HEVC_MAIN_10)
+            v4l2_set_ext_ctrl(s, MPEG_CID(HEVC_PROFILE), MPEG_VIDEO(HEVC_PROFILE_MAIN_10), "hevc profile", 1);
+        v4l2_set_hdr10(s);
+        qmin_cid = MPEG_CID(HEVC_MIN_QP);
+        qmax_cid = MPEG_CID(HEVC_MAX_QP);
+        qmin = 0;
+        qmax = 51;
         break;
     case AV_CODEC_ID_H263:
         qmin_cid = MPEG_CID(H263_MIN_QP);
@@ -331,6 +403,111 @@ dequeue:
     return ff_v4l2_context_dequeue_packet(capture, avpkt);
 }
 
+/*
+ * Containers that want the stream headers up front, as Matroska does, need
+ * them before the first frame, and a V4L2 encoder may only write them in
+ * front of it. Encode one black frame with a second instance and keep the
+ * headers that the extract_extradata filter finds in it.
+ */
+static av_cold int v4l2_encode_extradata(AVCodecContext *avctx)
+{
+    const AVBitStreamFilter *filter = av_bsf_get_by_name("extract_extradata");
+    AVCodecContext *probe = NULL;
+    AVBSFContext *bsf = NULL;
+    AVFrame *frame = NULL;
+    AVPacket *pkt = NULL;
+    const uint8_t *data;
+    size_t size;
+    int ret;
+
+    if (!filter)
+        return AVERROR_BSF_NOT_FOUND;
+
+    probe = avcodec_alloc_context3(avctx->codec);
+    frame = av_frame_alloc();
+    pkt = av_packet_alloc();
+    if (!probe || !frame || !pkt) {
+        ret = AVERROR(ENOMEM);
+        goto out;
+    }
+    probe->width = avctx->width;
+    probe->height = avctx->height;
+    probe->pix_fmt = avctx->pix_fmt;
+    probe->time_base = avctx->time_base;
+    probe->framerate = avctx->framerate;
+    probe->bit_rate = avctx->bit_rate;
+    probe->gop_size = avctx->gop_size;
+    probe->max_b_frames = avctx->max_b_frames;
+    probe->profile = avctx->profile;
+    probe->level = avctx->level;
+    probe->color_range = avctx->color_range;
+    probe->color_primaries = avctx->color_primaries;
+    probe->color_trc = avctx->color_trc;
+    probe->colorspace = avctx->colorspace;
+    probe->flags = avctx->flags & ~AV_CODEC_FLAG_GLOBAL_HEADER;
+    ret = avcodec_open2(probe, avctx->codec, NULL);
+    if (ret < 0)
+        goto out;
+
+    frame->format = avctx->pix_fmt;
+    frame->width = avctx->width;
+    frame->height = avctx->height;
+    frame->pts = 0;
+    ret = av_frame_get_buffer(frame, 0);
+    if (ret < 0)
+        goto out;
+    ret = av_image_fill_black(frame->data, (const ptrdiff_t [4]){
+                                  frame->linesize[0], frame->linesize[1],
+                                  frame->linesize[2], frame->linesize[3] },
+                              frame->format, AVCOL_RANGE_MPEG,
+                              frame->width, frame->height);
+    if (ret < 0)
+        goto out;
+    ret = avcodec_send_frame(probe, frame);
+    if (ret >= 0)
+        ret = avcodec_send_frame(probe, NULL);
+    if (ret >= 0)
+        ret = avcodec_receive_packet(probe, pkt);
+    if (ret < 0)
+        goto out;
+
+    ret = av_bsf_alloc(filter, &bsf);
+    if (ret < 0)
+        goto out;
+    ret = avcodec_parameters_from_context(bsf->par_in, probe);
+    if (ret < 0)
+        goto out;
+    bsf->time_base_in = probe->time_base;
+    ret = av_bsf_init(bsf);
+    if (ret >= 0)
+        ret = av_bsf_send_packet(bsf, pkt);
+    if (ret >= 0)
+        ret = av_bsf_receive_packet(bsf, pkt);
+    if (ret < 0)
+        goto out;
+
+    data = av_packet_get_side_data(pkt, AV_PKT_DATA_NEW_EXTRADATA, &size);
+    if (!data || !size) {
+        av_log(avctx, AV_LOG_WARNING, "no stream headers in the first frame\n");
+        goto out;
+    }
+    avctx->extradata = av_mallocz(size + AV_INPUT_BUFFER_PADDING_SIZE);
+    if (!avctx->extradata) {
+        ret = AVERROR(ENOMEM);
+        goto out;
+    }
+    memcpy(avctx->extradata, data, size);
+    avctx->extradata_size = size;
+    ret = 0;
+
+out:
+    av_bsf_free(&bsf);
+    av_packet_free(&pkt);
+    av_frame_free(&frame);
+    avcodec_free_context(&probe);
+    return ret;
+}
+
 static av_cold int v4l2_encode_init(AVCodecContext *avctx)
 {
     V4L2Context *capture, *output;
@@ -378,7 +555,16 @@ static av_cold int v4l2_encode_init(AVCodecContext *avctx)
         return AVERROR(EINVAL);
     }
 
-    return v4l2_prepare_encoder(s);
+    ret = v4l2_prepare_encoder(s);
+    if (ret < 0)
+        return ret;
+
+    /* VP8 and VP9 have no stream headers to give */
+    if (avctx->flags & AV_CODEC_FLAG_GLOBAL_HEADER &&
+        avctx->codec_id != AV_CODEC_ID_VP8 && avctx->codec_id != AV_CODEC_ID_VP9)
+        return v4l2_encode_extradata(avctx);
+
+    return 0;
 }
 
 static av_cold int v4l2_encode_close(AVCodecContext *avctx)
@@ -411,6 +597,17 @@ static const FFCodecDefault v4l2_m2m_defaults[] = {
     { NULL },
 };
 
+/*
+ * The raw formats V4L2 encoders take, so that frames of others are converted
+ * to the nearest, as 10-bit planar to P010; a device still takes what it has.
+ */
+static const enum AVPixelFormat v4l2_m2m_enc_pix_fmts[] = {
+    AV_PIX_FMT_NV12, AV_PIX_FMT_YUV420P, AV_PIX_FMT_NV21, AV_PIX_FMT_P010LE,
+    AV_PIX_FMT_NV16, AV_PIX_FMT_BGR0, AV_PIX_FMT_BGRA, AV_PIX_FMT_RGB0,
+    AV_PIX_FMT_RGBA, AV_PIX_FMT_0RGB, AV_PIX_FMT_ARGB, AV_PIX_FMT_RGB24,
+    AV_PIX_FMT_RGB565LE, AV_PIX_FMT_NONE
+};
+
 #define M2MENC_CLASS(NAME, OPTIONS_NAME) \
     static const AVClass v4l2_m2m_ ## NAME ## _enc_class = { \
         .class_name = #NAME "_v4l2m2m_encoder", \
@@ -434,8 +631,8 @@ static const FFCodecDefault v4l2_m2m_defaults[] = {
         .defaults       = v4l2_m2m_defaults, \
         .p.capabilities = AV_CODEC_CAP_HARDWARE | AV_CODEC_CAP_DELAY, \
         .color_ranges   = AVCOL_RANGE_MPEG, \
-        .caps_internal  = FF_CODEC_CAP_NOT_INIT_THREADSAFE | \
-                          FF_CODEC_CAP_INIT_CLEANUP, \
+        CODEC_PIXFMTS_ARRAY(v4l2_m2m_enc_pix_fmts), \
+        .caps_internal  = FF_CODEC_CAP_INIT_CLEANUP, \
         .p.wrapper_name = "v4l2m2m", \
     }
 
@@ -444,3 +641,5 @@ M2MENC(h263, "H.263", options,       AV_CODEC_ID_H263);
 M2MENC(h264, "H.264", options,       AV_CODEC_ID_H264);
 M2MENC(hevc, "HEVC",  options,       AV_CODEC_ID_HEVC);
 M2MENC(vp8,  "VP8",   options,       AV_CODEC_ID_VP8);
+M2MENC(vp9,  "VP9",   options,       AV_CODEC_ID_VP9);
+M2MENC(av1,  "AV1",   options,       AV_CODEC_ID_AV1);

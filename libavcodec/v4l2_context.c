@@ -467,28 +467,89 @@ static int v4l2_release_buffers(V4L2Context* ctx)
     return ioctl(ctx_to_m2mctx(ctx)->fd, VIDIOC_REQBUFS, &req);
 }
 
+/* The colorimetry of the frames an encoder is given, for its stream */
+static void v4l2_set_colorimetry(V4L2Context *ctx)
+{
+    AVCodecContext *avctx = ctx_to_m2mctx(ctx)->avctx;
+    uint32_t cs = V4L2_COLORSPACE_DEFAULT, xfer = V4L2_XFER_FUNC_DEFAULT;
+    uint32_t enc = V4L2_YCBCR_ENC_DEFAULT, quant = V4L2_QUANTIZATION_DEFAULT;
+
+    if (!V4L2_TYPE_IS_OUTPUT(ctx->type) || !avctx || !av_codec_is_encoder(avctx->codec))
+        return;
+
+    switch (avctx->color_primaries) {
+    case AVCOL_PRI_BT709:     cs = V4L2_COLORSPACE_REC709; break;
+    case AVCOL_PRI_BT470M:    cs = V4L2_COLORSPACE_470_SYSTEM_M; break;
+    case AVCOL_PRI_BT470BG:   cs = V4L2_COLORSPACE_470_SYSTEM_BG; break;
+    case AVCOL_PRI_SMPTE170M: cs = V4L2_COLORSPACE_SMPTE170M; break;
+    case AVCOL_PRI_SMPTE240M: cs = V4L2_COLORSPACE_SMPTE240M; break;
+    case AVCOL_PRI_BT2020:    cs = V4L2_COLORSPACE_BT2020; break;
+    case AVCOL_PRI_SMPTE431:  cs = V4L2_COLORSPACE_DCI_P3; break;
+    default: break;
+    }
+    switch (avctx->color_trc) {
+    case AVCOL_TRC_BT709:
+    case AVCOL_TRC_SMPTE170M:
+    case AVCOL_TRC_BT2020_10:
+    case AVCOL_TRC_BT2020_12:    xfer = V4L2_XFER_FUNC_709; break;
+    case AVCOL_TRC_SMPTE240M:    xfer = V4L2_XFER_FUNC_SMPTE240M; break;
+    case AVCOL_TRC_LINEAR:       xfer = V4L2_XFER_FUNC_NONE; break;
+    case AVCOL_TRC_IEC61966_2_1: xfer = V4L2_XFER_FUNC_SRGB; break;
+    case AVCOL_TRC_SMPTE2084:    xfer = V4L2_XFER_FUNC_SMPTE2084; break;
+    case AVCOL_TRC_SMPTE428:     xfer = V4L2_XFER_FUNC_DCI_P3; break;
+    default: break;
+    }
+    switch (avctx->colorspace) {
+    case AVCOL_SPC_BT709:      enc = V4L2_YCBCR_ENC_709; break;
+    case AVCOL_SPC_BT470BG:
+    case AVCOL_SPC_SMPTE170M:  enc = V4L2_YCBCR_ENC_601; break;
+    case AVCOL_SPC_SMPTE240M:  enc = V4L2_YCBCR_ENC_SMPTE240M; break;
+    case AVCOL_SPC_BT2020_NCL: enc = V4L2_YCBCR_ENC_BT2020; break;
+    case AVCOL_SPC_BT2020_CL:  enc = V4L2_YCBCR_ENC_BT2020_CONST_LUM; break;
+    default: break;
+    }
+    if (avctx->color_range == AVCOL_RANGE_JPEG)
+        quant = V4L2_QUANTIZATION_FULL_RANGE;
+    else if (avctx->color_range == AVCOL_RANGE_MPEG)
+        quant = V4L2_QUANTIZATION_LIM_RANGE;
+
+    if (V4L2_TYPE_IS_MULTIPLANAR(ctx->type)) {
+        ctx->format.fmt.pix_mp.colorspace = cs;
+        ctx->format.fmt.pix_mp.xfer_func = xfer;
+        ctx->format.fmt.pix_mp.ycbcr_enc = enc;
+        ctx->format.fmt.pix_mp.quantization = quant;
+    } else {
+        ctx->format.fmt.pix.colorspace = cs;
+        ctx->format.fmt.pix.xfer_func = xfer;
+        ctx->format.fmt.pix.ycbcr_enc = enc;
+        ctx->format.fmt.pix.quantization = quant;
+    }
+}
+
 static inline int v4l2_try_raw_format(V4L2Context* ctx, enum AVPixelFormat pixfmt)
 {
     struct v4l2_format *fmt = &ctx->format;
     uint32_t v4l2_fmt;
-    int ret;
+    int i, ret;
 
-    v4l2_fmt = ff_v4l2_format_avfmt_to_v4l2(pixfmt);
-    if (!v4l2_fmt)
-        return AVERROR(EINVAL);
+    /* A layout may have more than one fourcc; take the first the driver has */
+    for (i = 0; (v4l2_fmt = ff_v4l2_format_avfmt_to_v4l2_nth(pixfmt, i)); i++) {
+        if (V4L2_TYPE_IS_MULTIPLANAR(ctx->type))
+            fmt->fmt.pix_mp.pixelformat = v4l2_fmt;
+        else
+            fmt->fmt.pix.pixelformat = v4l2_fmt;
 
-    if (V4L2_TYPE_IS_MULTIPLANAR(ctx->type))
-        fmt->fmt.pix_mp.pixelformat = v4l2_fmt;
-    else
-        fmt->fmt.pix.pixelformat = v4l2_fmt;
+        fmt->type = ctx->type;
+        v4l2_set_colorimetry(ctx);
 
-    fmt->type = ctx->type;
+        ret = ioctl(ctx_to_m2mctx(ctx)->fd, VIDIOC_TRY_FMT, fmt);
+        /* A driver may answer with another format rather than fail */
+        if (!ret && (V4L2_TYPE_IS_MULTIPLANAR(ctx->type) ?
+                     fmt->fmt.pix_mp.pixelformat : fmt->fmt.pix.pixelformat) == v4l2_fmt)
+            return 0;
+    }
 
-    ret = ioctl(ctx_to_m2mctx(ctx)->fd, VIDIOC_TRY_FMT, fmt);
-    if (ret)
-        return AVERROR(EINVAL);
-
-    return 0;
+    return AVERROR(EINVAL);
 }
 
 static int v4l2_get_raw_format(V4L2Context* ctx, enum AVPixelFormat *p)

@@ -42,6 +42,17 @@ static const struct fmt_conversion {
     { AV_FMT(RGB24),       AV_CODEC(RAWVIDEO),    V4L2_FMT(RGB24) },
     { AV_FMT(BGR0),        AV_CODEC(RAWVIDEO),    V4L2_FMT(BGR32) },
     { AV_FMT(0RGB),        AV_CODEC(RAWVIDEO),    V4L2_FMT(RGB32) },
+    /* The same layouts with the fourccs that say where alpha is */
+#ifdef V4L2_PIX_FMT_XBGR32
+    { AV_FMT(BGR0),        AV_CODEC(RAWVIDEO),    V4L2_FMT(XBGR32) },
+    { AV_FMT(BGRA),        AV_CODEC(RAWVIDEO),    V4L2_FMT(ABGR32) },
+    { AV_FMT(0RGB),        AV_CODEC(RAWVIDEO),    V4L2_FMT(XRGB32) },
+    { AV_FMT(ARGB),        AV_CODEC(RAWVIDEO),    V4L2_FMT(ARGB32) },
+#endif
+#ifdef V4L2_PIX_FMT_RGBX32
+    { AV_FMT(RGB0),        AV_CODEC(RAWVIDEO),    V4L2_FMT(RGBX32) },
+    { AV_FMT(RGBA),        AV_CODEC(RAWVIDEO),    V4L2_FMT(RGBA32) },
+#endif
     { AV_FMT(GRAY8),       AV_CODEC(RAWVIDEO),    V4L2_FMT(GREY) },
     { AV_FMT(YUV420P),     AV_CODEC(RAWVIDEO),    V4L2_FMT(YUV420) },
     { AV_FMT(YUYV422),     AV_CODEC(RAWVIDEO),    V4L2_FMT(YUYV) },
@@ -104,6 +115,9 @@ static const struct fmt_conversion {
 #ifdef V4L2_PIX_FMT_VP9
     { AV_FMT(NONE),        AV_CODEC(VP9),         V4L2_FMT(VP9) },
 #endif
+#ifdef V4L2_PIX_FMT_AV1
+    { AV_FMT(NONE),        AV_CODEC(AV1),         V4L2_FMT(AV1) },
+#endif
 #ifdef V4L2_PIX_FMT_HEVC
     { AV_FMT(NONE),        AV_CODEC(HEVC),        V4L2_FMT(HEVC) },
 #endif
@@ -127,6 +141,16 @@ uint32_t ff_v4l2_format_avfmt_to_v4l2(enum AVPixelFormat avfmt)
     int i;
     for (i = 0; i < FF_ARRAY_ELEMS(fmt_map); i++) {
         if (fmt_map[i].avfmt == avfmt)
+            return fmt_map[i].v4l2_fmt;
+    }
+    return 0;
+}
+
+uint32_t ff_v4l2_format_avfmt_to_v4l2_nth(enum AVPixelFormat avfmt, int n)
+{
+    int i;
+    for (i = 0; i < FF_ARRAY_ELEMS(fmt_map); i++) {
+        if (fmt_map[i].avfmt == avfmt && !n--)
             return fmt_map[i].v4l2_fmt;
     }
     return 0;
