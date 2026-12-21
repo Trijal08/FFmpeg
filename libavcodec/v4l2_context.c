@@ -729,6 +729,11 @@ int ff_v4l2_context_init(V4L2Context* ctx)
     req.count = ctx->num_buffers;
     req.memory = V4L2_MEMORY_MMAP;
     req.type = ctx->type;
+#ifdef V4L2_MEMORY_FLAG_NON_COHERENT
+    /* these are read by the CPU, the driver ignores it if it cannot */
+    if (!V4L2_TYPE_IS_OUTPUT(ctx->type))
+        req.flags = V4L2_MEMORY_FLAG_NON_COHERENT;
+#endif
     ret = ioctl(s->fd, VIDIOC_REQBUFS, &req);
     if (ret < 0) {
         av_log(logger(ctx), AV_LOG_ERROR, "%s VIDIOC_REQBUFS failed: %s\n", ctx->name, strerror(errno));
