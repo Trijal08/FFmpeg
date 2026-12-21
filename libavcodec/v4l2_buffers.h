@@ -26,6 +26,7 @@
 
 #include <stdatomic.h>
 #include <stddef.h>
+#include <sys/types.h>
 #include <linux/videodev2.h>
 
 #include "libavutil/frame.h"
@@ -62,6 +63,13 @@ typedef struct V4L2Buffer {
 
     /* for frames that are passed on without copying, see ff_v4l2_drm_format() */
     AVDRMFrameDescriptor drm_desc;
+
+    /* an imported frame, held while the driver uses its dma-buf */
+    AVFrame *frame;
+    /* the dma-buf last queued here, so it is queued here again: the driver
+     * keeps its mapping for as long as the same buffer comes back */
+    dev_t dmabuf_dev;
+    ino_t dmabuf_ino;
 
     /* the v4l2_buffer buf.m.planes pointer uses the planes[] mem */
     struct v4l2_buffer buf;
@@ -114,6 +122,18 @@ int ff_v4l2_buffer_avpkt_to_buf(const AVPacket *pkt, V4L2Buffer *out);
  * @returns 0 in case of success, a negative AVERROR code otherwise
  */
 int ff_v4l2_buffer_avframe_to_buf(const AVFrame *frame, V4L2Buffer *out);
+
+/**
+ * Queues a DRM PRIME frame's dma-buf in a buffer of an importing context
+ * without copying it, holding a reference to the frame until the buffer is
+ * dequeued.
+ *
+ * @param[in] frame A DRM PRIME frame
+ * @param[in] out The V4L2Buffer to import it into
+ *
+ * @returns 0 in case of success, a negative AVERROR code otherwise
+ */
+int ff_v4l2_buffer_import_drmframe(const AVFrame *frame, V4L2Buffer *out);
 
 /**
  * Initializes a V4L2Buffer

@@ -660,6 +660,77 @@ int ff_v4l2_buffer_avframe_to_buf(const AVFrame *frame, V4L2Buffer *out)
     return v4l2_buffer_swframe_to_buf(frame, out);
 }
 
+int ff_v4l2_buffer_import_drmframe(const AVFrame *frame, V4L2Buffer *out)
+{
+    const AVDRMFrameDescriptor *desc = (const AVDRMFrameDescriptor *)frame->data[0];
+    const struct v4l2_format *fmt = &out->context->format;
+    const int mp = V4L2_TYPE_IS_MULTIPLANAR(out->context->type);
+    const unsigned int height = mp ? fmt->fmt.pix_mp.height : fmt->fmt.pix.height;
+    const int bytesperline = mp ? fmt->fmt.pix_mp.plane_fmt[0].bytesperline :
+                                  fmt->fmt.pix.bytesperline;
+    const AVDRMObjectDescriptor *obj;
+    const AVDRMLayerDescriptor *layer;
+    int linesizes[4];
+    ptrdiff_t linesizes_p[4];
+    size_t sizes[4];
+    ptrdiff_t offset;
+    int i, ret;
+
+    if (frame->format != AV_PIX_FMT_DRM_PRIME || !desc || desc->nb_layers != 1 ||
+        out->num_planes != 1)
+        return AVERROR(EINVAL);
+    layer = &desc->layers[0];
+    obj = &desc->objects[layer->planes[0].object_index];
+
+    /*
+     * The device was given a single-plane format: its planes follow each other
+     * in one buffer at the pitch it set, as for a copied frame. The frame has
+     * to be laid out the same in one dma-buf.
+     */
+    ret = av_image_fill_linesizes(linesizes, out->context->av_pix_fmt, bytesperline);
+    if (ret < 0)
+        return ret;
+    for (i = 0; i < 4; i++)
+        linesizes_p[i] = linesizes[i];
+    ret = av_image_fill_plane_sizes(sizes, out->context->av_pix_fmt, height, linesizes_p);
+    if (ret < 0)
+        return ret;
+    offset = layer->planes[0].offset;
+    for (i = 0; i < layer->nb_planes; i++) {
+        if (layer->planes[i].object_index != layer->planes[0].object_index ||
+            layer->planes[i].offset != offset || layer->planes[i].pitch != linesizes[i])
+            goto layout;
+        offset += sizes[i];
+    }
+    if (offset > obj->size || (!mp && layer->planes[0].offset))
+        goto layout;
+
+    out->frame = av_frame_clone(frame);
+    if (!out->frame)
+        return AVERROR(ENOMEM);
+
+    if (mp) {
+        out->planes[0].m.fd = obj->fd;
+        out->planes[0].length = obj->size;
+        out->planes[0].bytesused = offset;
+        out->planes[0].data_offset = layer->planes[0].offset;
+        out->buf.length = 1;
+    } else {
+        out->buf.m.fd = obj->fd;
+        out->buf.length = obj->size;
+        out->buf.bytesused = offset;
+    }
+    v4l2_set_pts(out, frame->pts);
+
+    return 0;
+
+layout:
+    av_log(logger(out), AV_LOG_ERROR,
+           "%s: the frame's planes are not laid out as the device takes them\n",
+           out->context->name);
+    return AVERROR(EINVAL);
+}
+
 int ff_v4l2_buffer_buf_to_avframe(AVFrame *frame, V4L2Buffer *avbuf)
 {
     int ret;
@@ -745,9 +816,20 @@ int ff_v4l2_buffer_initialize(V4L2Buffer* avbuf, int index)
     V4L2Context *ctx = avbuf->context;
     int ret, i;
 
-    avbuf->buf.memory = V4L2_MEMORY_MMAP;
+    avbuf->buf.memory = ctx->dmabuf_import ? V4L2_MEMORY_DMABUF : V4L2_MEMORY_MMAP;
     avbuf->buf.type = ctx->type;
     avbuf->buf.index = index;
+
+    /* An imported buffer is the dma-buf of the frame it is queued with */
+    if (ctx->dmabuf_import) {
+        avbuf->num_planes = 1;
+        if (V4L2_TYPE_IS_MULTIPLANAR(ctx->type)) {
+            avbuf->buf.length = 1;
+            avbuf->buf.m.planes = avbuf->planes;
+        }
+        avbuf->status = V4L2BUF_AVAILABLE;
+        return 0;
+    }
 
     if (V4L2_TYPE_IS_MULTIPLANAR(ctx->type)) {
         avbuf->buf.length = VIDEO_MAX_PLANES;

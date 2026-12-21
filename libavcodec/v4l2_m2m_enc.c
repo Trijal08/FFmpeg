@@ -35,6 +35,8 @@
 #include "libavutil/pixfmt.h"
 #include "libavutil/opt.h"
 #include "codec_internal.h"
+#include "hwconfig.h"
+#include "libavutil/hwcontext.h"
 #include "profiles.h"
 #include "v4l2_context.h"
 #include "v4l2_m2m.h"
@@ -423,6 +425,16 @@ dequeue:
                                           s->draining || !v4l2_output_free(output) ? -1 : 0);
 }
 
+/* The layout of the frames: DRM PRIME frames give it apart from their format */
+static enum AVPixelFormat v4l2_source_format(const AVCodecContext *avctx)
+{
+    if (avctx->pix_fmt != AV_PIX_FMT_DRM_PRIME)
+        return avctx->pix_fmt;
+    if (avctx->hw_frames_ctx)
+        return ((const AVHWFramesContext *)avctx->hw_frames_ctx->data)->sw_format;
+    return avctx->sw_pix_fmt;
+}
+
 /*
  * Containers that want the stream headers up front, as Matroska does, need
  * them before the first frame, and a V4L2 encoder may only write them in
@@ -452,7 +464,8 @@ static av_cold int v4l2_encode_extradata(AVCodecContext *avctx)
     }
     probe->width = avctx->width;
     probe->height = avctx->height;
-    probe->pix_fmt = avctx->pix_fmt;
+    /* the probe encodes a frame of its own, in memory, of the same layout */
+    probe->pix_fmt = v4l2_source_format(avctx);
     probe->time_base = avctx->time_base;
     probe->framerate = avctx->framerate;
     probe->bit_rate = avctx->bit_rate;
@@ -471,7 +484,7 @@ static av_cold int v4l2_encode_extradata(AVCodecContext *avctx)
     if (ret < 0)
         goto out;
 
-    frame->format = avctx->pix_fmt;
+    frame->format = probe->pix_fmt;
     frame->width = avctx->width;
     frame->height = avctx->height;
     frame->pts = 0;
@@ -552,7 +565,13 @@ static av_cold int v4l2_encode_init(AVCodecContext *avctx)
 
     /* output context */
     output->av_codec_id = AV_CODEC_ID_RAWVIDEO;
-    output->av_pix_fmt = avctx->pix_fmt;
+    output->av_pix_fmt = v4l2_source_format(avctx);
+    output->dmabuf_import = avctx->pix_fmt == AV_PIX_FMT_DRM_PRIME;
+    if (output->av_pix_fmt == AV_PIX_FMT_NONE) {
+        av_log(avctx, AV_LOG_ERROR, "DRM PRIME frames need their layout in sw_pix_fmt "
+               "or a frames context\n");
+        return AVERROR(EINVAL);
+    }
 
     /* capture context */
     capture->av_codec_id = avctx->codec_id;
@@ -571,7 +590,7 @@ static av_cold int v4l2_encode_init(AVCodecContext *avctx)
         v4l2_fmt_output = output->format.fmt.pix.pixelformat;
 
     pix_fmt_output = ff_v4l2_format_v4l2_to_avfmt(v4l2_fmt_output, AV_CODEC_ID_RAWVIDEO);
-    if (pix_fmt_output != avctx->pix_fmt) {
+    if (pix_fmt_output != output->av_pix_fmt) {
         const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(pix_fmt_output);
         av_log(avctx, AV_LOG_ERROR, "Encoder requires %s pixel format.\n", desc->name);
         return AVERROR(EINVAL);
@@ -635,7 +654,13 @@ static const enum AVPixelFormat v4l2_m2m_enc_pix_fmts[] = {
     AV_PIX_FMT_NV12, AV_PIX_FMT_YUV420P, AV_PIX_FMT_NV21, AV_PIX_FMT_P010LE,
     AV_PIX_FMT_NV16, AV_PIX_FMT_BGR0, AV_PIX_FMT_BGRA, AV_PIX_FMT_RGB0,
     AV_PIX_FMT_RGBA, AV_PIX_FMT_0RGB, AV_PIX_FMT_ARGB, AV_PIX_FMT_RGB24,
-    AV_PIX_FMT_RGB565LE, AV_PIX_FMT_NONE
+    AV_PIX_FMT_RGB565LE, AV_PIX_FMT_DRM_PRIME, AV_PIX_FMT_NONE
+};
+
+/* DRM PRIME frames are imported as they are, with or without a frames context */
+static const AVCodecHWConfigInternal *const v4l2_m2m_enc_hw_configs[] = {
+    HW_CONFIG_ENCODER(0, 1, 1, DRM_PRIME, DRM),
+    NULL
 };
 
 #define M2MENC_CLASS(NAME, OPTIONS_NAME) \
@@ -662,6 +687,7 @@ static const enum AVPixelFormat v4l2_m2m_enc_pix_fmts[] = {
         .p.capabilities = AV_CODEC_CAP_HARDWARE | AV_CODEC_CAP_DELAY, \
         .color_ranges   = AVCOL_RANGE_MPEG, \
         CODEC_PIXFMTS_ARRAY(v4l2_m2m_enc_pix_fmts), \
+        .hw_configs     = v4l2_m2m_enc_hw_configs, \
         .caps_internal  = FF_CODEC_CAP_INIT_CLEANUP, \
         .p.wrapper_name = "v4l2m2m", \
     }

@@ -88,6 +88,14 @@ typedef struct V4L2Context {
     int streamon;
 
     /**
+     * The buffers are the caller's dma-bufs, imported from DRM PRIME frames
+     * (V4L2_MEMORY_DMABUF) rather than memory of the device's own.
+     */
+    int dmabuf_import;
+    /* the next buffer to try for an imported frame without one of its own */
+    int import_next;
+
+    /**
      *  Either no more buffers available or an unrecoverable error was notified
      *  by the V4L2 kernel driver: once set the context has to be exited.
      */

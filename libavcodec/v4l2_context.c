@@ -23,6 +23,7 @@
 
 #include <linux/videodev2.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #include <fcntl.h>
@@ -52,6 +53,11 @@ static inline V4L2m2mContext *ctx_to_m2mctx(V4L2Context *ctx)
 static inline AVCodecContext *logger(V4L2Context *ctx)
 {
     return ctx_to_m2mctx(ctx)->avctx;
+}
+
+static inline enum v4l2_memory v4l2_memory(const V4L2Context *ctx)
+{
+    return ctx->dmabuf_import ? V4L2_MEMORY_DMABUF : V4L2_MEMORY_MMAP;
 }
 
 static inline unsigned int v4l2_get_width(struct v4l2_format *fmt)
@@ -377,7 +383,7 @@ start:
 
 dequeue:
         memset(&buf, 0, sizeof(buf));
-        buf.memory = V4L2_MEMORY_MMAP;
+        buf.memory = v4l2_memory(ctx);
         buf.type = ctx->type;
         if (V4L2_TYPE_IS_MULTIPLANAR(ctx->type)) {
             memset(planes, 0, sizeof(planes));
@@ -412,6 +418,8 @@ dequeue:
         avbuf = &ctx->buffers[buf.index];
         avbuf->status = V4L2BUF_AVAILABLE;
         avbuf->buf = buf;
+        /* the device is done with an imported frame */
+        av_frame_free(&avbuf->frame);
         if (V4L2_TYPE_IS_MULTIPLANAR(ctx->type)) {
             memcpy(avbuf->planes, planes, sizeof(planes));
             avbuf->buf.m.planes = avbuf->planes;
@@ -441,10 +449,54 @@ static V4L2Buffer* v4l2_getfree_v4l2buf(V4L2Context *ctx)
     return NULL;
 }
 
+/*
+ * A free buffer for an imported frame: the one its dma-buf went into before if
+ * that is free, so the driver reuses its mapping, or else the free buffer
+ * unused the longest.
+ */
+static V4L2Buffer *v4l2_getfree_import(V4L2Context *ctx, const AVFrame *frame)
+{
+    const AVDRMFrameDescriptor *desc = (const AVDRMFrameDescriptor *)frame->data[0];
+    V4L2Buffer *avbuf = NULL;
+    struct stat st;
+    int i;
+
+    while (v4l2_dequeue_v4l2buf(ctx, 0))
+        ;
+
+    if (!desc || !desc->nb_layers || fstat(desc->objects[desc->layers[0].planes[0].object_index].fd, &st))
+        return NULL;
+
+    for (i = 0; i < ctx->num_buffers; i++) {
+        V4L2Buffer *b = &ctx->buffers[i];
+
+        if (b->dmabuf_ino == st.st_ino && b->dmabuf_dev == st.st_dev) {
+            avbuf = b;
+            break;
+        }
+    }
+    /* Its buffer is still with the device: queue it at another */
+    if (avbuf && avbuf->status != V4L2BUF_AVAILABLE)
+        avbuf = NULL;
+    for (i = 0; !avbuf && i < ctx->num_buffers; i++) {
+        V4L2Buffer *b = &ctx->buffers[(ctx->import_next + i) % ctx->num_buffers];
+
+        if (b->status == V4L2BUF_AVAILABLE)
+            avbuf = b;
+    }
+    if (!avbuf)
+        return NULL;
+
+    ctx->import_next = (avbuf - ctx->buffers + 1) % ctx->num_buffers;
+    avbuf->dmabuf_dev = st.st_dev;
+    avbuf->dmabuf_ino = st.st_ino;
+    return avbuf;
+}
+
 static int v4l2_release_buffers(V4L2Context* ctx)
 {
     struct v4l2_requestbuffers req = {
-        .memory = V4L2_MEMORY_MMAP,
+        .memory = v4l2_memory(ctx),
         .type = ctx->type,
         .count = 0, /* 0 -> unmaps buffers from the driver */
     };
@@ -452,6 +504,8 @@ static int v4l2_release_buffers(V4L2Context* ctx)
 
     for (i = 0; i < ctx->num_buffers; i++) {
         V4L2Buffer *buffer = &ctx->buffers[i];
+
+        av_frame_free(&buffer->frame);
 
         for (j = 0; j < buffer->num_planes; j++) {
             struct V4L2Plane_info *p = &buffer->plane_info[j];
@@ -544,9 +598,14 @@ static inline int v4l2_try_raw_format(V4L2Context* ctx, enum AVPixelFormat pixfm
 
         ret = ioctl(ctx_to_m2mctx(ctx)->fd, VIDIOC_TRY_FMT, fmt);
         /* A driver may answer with another format rather than fail */
-        if (!ret && (V4L2_TYPE_IS_MULTIPLANAR(ctx->type) ?
-                     fmt->fmt.pix_mp.pixelformat : fmt->fmt.pix.pixelformat) == v4l2_fmt)
-            return 0;
+        if (ret || (V4L2_TYPE_IS_MULTIPLANAR(ctx->type) ?
+                    fmt->fmt.pix_mp.pixelformat : fmt->fmt.pix.pixelformat) != v4l2_fmt)
+            continue;
+        /* An imported frame is one dma-buf, so its format is one buffer */
+        if (ctx->dmabuf_import && V4L2_TYPE_IS_MULTIPLANAR(ctx->type) &&
+            fmt->fmt.pix_mp.num_planes != 1)
+            continue;
+        return 0;
     }
 
     return AVERROR(EINVAL);
@@ -635,6 +694,15 @@ int ff_v4l2_context_set_status(V4L2Context* ctx, uint32_t cmd)
 
     ctx->streamon = (cmd == VIDIOC_STREAMON);
 
+    /* Stopping gives back every queued buffer, and so the frames imported */
+    if (cmd == VIDIOC_STREAMOFF && ctx->buffers) {
+        for (int i = 0; i < ctx->num_buffers; i++) {
+            if (ctx->dmabuf_import)
+                ctx->buffers[i].status = V4L2BUF_AVAILABLE;
+            av_frame_free(&ctx->buffers[i].frame);
+        }
+    }
+
     return 0;
 }
 
@@ -652,15 +720,24 @@ int ff_v4l2_context_enqueue_frame(V4L2Context* ctx, const AVFrame* frame)
         return 0;
     }
 
-    avbuf = v4l2_getfree_v4l2buf(ctx);
-    if (!avbuf)
-        return AVERROR(EAGAIN);
-
-    ret = ff_v4l2_buffer_avframe_to_buf(frame, avbuf);
+    if (ctx->dmabuf_import) {
+        avbuf = v4l2_getfree_import(ctx, frame);
+        if (!avbuf)
+            return AVERROR(EAGAIN);
+        ret = ff_v4l2_buffer_import_drmframe(frame, avbuf);
+    } else {
+        avbuf = v4l2_getfree_v4l2buf(ctx);
+        if (!avbuf)
+            return AVERROR(EAGAIN);
+        ret = ff_v4l2_buffer_avframe_to_buf(frame, avbuf);
+    }
     if (ret)
         return ret;
 
-    return ff_v4l2_buffer_enqueue(avbuf);
+    ret = ff_v4l2_buffer_enqueue(avbuf);
+    if (ret)
+        av_frame_free(&avbuf->frame);
+    return ret;
 }
 
 int ff_v4l2_context_enqueue_packet(V4L2Context* ctx, const AVPacket* pkt)
@@ -791,7 +868,7 @@ int ff_v4l2_context_init(V4L2Context* ctx)
 
     memset(&req, 0, sizeof(req));
     req.count = ctx->num_buffers;
-    req.memory = V4L2_MEMORY_MMAP;
+    req.memory = v4l2_memory(ctx);
     req.type = ctx->type;
 #ifdef V4L2_MEMORY_FLAG_NON_COHERENT
     /* these are read by the CPU, the driver ignores it if it cannot */
