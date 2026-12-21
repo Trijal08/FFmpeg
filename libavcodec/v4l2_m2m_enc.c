@@ -356,6 +356,18 @@ static int v4l2_send_frame(AVCodecContext *avctx, const AVFrame *frame)
     return ff_v4l2_context_enqueue_frame(output, frame);
 }
 
+static int v4l2_output_free(const V4L2Context *output)
+{
+    if (!output->buffers)
+        return 1;
+
+    for (int i = 0; i < output->num_buffers; i++)
+        if (output->buffers[i].status != V4L2BUF_IN_DRIVER)
+            return 1;
+
+    return 0;
+}
+
 static int v4l2_receive_packet(AVCodecContext *avctx, AVPacket *avpkt)
 {
     V4L2m2mContext *s = ((V4L2m2mPriv*)avctx->priv_data)->context;
@@ -400,7 +412,15 @@ static int v4l2_receive_packet(AVCodecContext *avctx, AVPacket *avpkt)
     }
 
 dequeue:
-    return ff_v4l2_context_dequeue_packet(capture, avpkt);
+    /*
+     * A mem2mem device signals POLLOUT only for an input buffer it has
+     * finished with, so blocking here while input buffers are still free would
+     * hold back the next frame until the current one is encoded, and the
+     * device would idle while the caller prepares it. Keep frames queued ahead
+     * instead, and wait only once every input buffer is in the driver.
+     */
+    return ff_v4l2_context_dequeue_packet(capture, avpkt,
+                                          s->draining || !v4l2_output_free(output) ? -1 : 0);
 }
 
 /*
