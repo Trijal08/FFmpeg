@@ -23,16 +23,67 @@
 
 #include <linux/videodev2.h>
 #include <sys/ioctl.h>
+#include "libavutil/hwcontext.h"
 #include "libavutil/pixfmt.h"
 #include "libavutil/pixdesc.h"
 #include "libavutil/opt.h"
 #include "libavcodec/avcodec.h"
 #include "codec_internal.h"
 #include "libavcodec/decode.h"
+#include "libavcodec/hwconfig.h"
 
 #include "v4l2_context.h"
 #include "v4l2_m2m.h"
 #include "v4l2_fmt.h"
+
+/* Ask the user whether to pass frames on as they are, or to map them. */
+static int v4l2_choose_format(AVCodecContext *avctx, enum AVPixelFormat sw_format)
+{
+    V4L2m2mContext *s = ((V4L2m2mPriv*)avctx->priv_data)->context;
+    const enum AVPixelFormat formats[] = {
+        AV_PIX_FMT_DRM_PRIME, sw_format, AV_PIX_FMT_NONE
+    };
+    AVHWFramesContext *frames;
+    int ret;
+
+    av_buffer_unref(&s->frames_ref);
+    avctx->pix_fmt = sw_format;
+    if (!ff_v4l2_drm_format(sw_format))
+        return 0;
+
+    avctx->sw_pix_fmt = sw_format;
+    ret = ff_get_format(avctx, formats);
+    if (ret < 0)
+        return ret;
+
+    avctx->pix_fmt = ret;
+    if (avctx->pix_fmt != AV_PIX_FMT_DRM_PRIME)
+        return 0;
+
+    if (!s->device_ref) {
+        s->device_ref = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_DRM);
+        if (!s->device_ref)
+            return AVERROR(ENOMEM);
+        ret = av_hwdevice_ctx_init(s->device_ref);
+        if (ret < 0)
+            return ret;
+    }
+
+    s->frames_ref = av_hwframe_ctx_alloc(s->device_ref);
+    if (!s->frames_ref)
+        return AVERROR(ENOMEM);
+
+    frames = (AVHWFramesContext *)s->frames_ref->data;
+    frames->format    = AV_PIX_FMT_DRM_PRIME;
+    frames->sw_format = sw_format;
+    frames->width     = s->capture.format.fmt.pix_mp.width;
+    frames->height    = s->capture.format.fmt.pix_mp.height;
+    ret = av_hwframe_ctx_init(s->frames_ref);
+    if (ret < 0)
+        av_buffer_unref(&s->frames_ref);
+
+    return ret;
+}
 
 static int v4l2_try_start(AVCodecContext *avctx)
 {
@@ -63,8 +114,12 @@ static int v4l2_try_start(AVCodecContext *avctx)
     }
 
     /* 2.1 update the AVCodecContext */
-    avctx->pix_fmt = ff_v4l2_format_v4l2_to_avfmt(capture->format.fmt.pix_mp.pixelformat, AV_CODEC_ID_RAWVIDEO);
-    capture->av_pix_fmt = avctx->pix_fmt;
+    capture->av_pix_fmt = ff_v4l2_format_v4l2_to_avfmt(capture->format.fmt.pix_mp.pixelformat, AV_CODEC_ID_RAWVIDEO);
+    ret = v4l2_choose_format(avctx, capture->av_pix_fmt);
+    if (ret < 0) {
+        av_log(avctx, AV_LOG_ERROR, "can't choose a pixel format\n");
+        return ret;
+    }
 
     /* 3. set the crop parameters */
     selection.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
@@ -230,6 +285,11 @@ static const AVOption options[] = {
     { NULL},
 };
 
+static const AVCodecHWConfigInternal *const v4l2_m2m_hw_configs[] = {
+    HW_CONFIG_INTERNAL(DRM_PRIME),
+    NULL
+};
+
 #define M2MDEC_CLASS(NAME) \
     static const AVClass v4l2_m2m_ ## NAME ## _dec_class = { \
         .class_name = #NAME "_v4l2m2m_decoder", \
@@ -251,6 +311,7 @@ static const AVOption options[] = {
         FF_CODEC_RECEIVE_FRAME_CB(v4l2_receive_frame), \
         .close          = v4l2_decode_close, \
         .bsfs           = bsf_name, \
+        .hw_configs     = v4l2_m2m_hw_configs, \
         .p.capabilities = AV_CODEC_CAP_HARDWARE | AV_CODEC_CAP_DELAY | AV_CODEC_CAP_AVOID_PROBING, \
         .caps_internal  = FF_CODEC_CAP_NOT_INIT_THREADSAFE | \
                           FF_CODEC_CAP_INIT_CLEANUP, \

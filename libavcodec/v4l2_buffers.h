@@ -29,6 +29,7 @@
 #include <linux/videodev2.h>
 
 #include "libavutil/frame.h"
+#include "libavutil/hwcontext_drm.h"
 #include "packet.h"
 
 enum V4L2Buffer_status {
@@ -58,6 +59,9 @@ typedef struct V4L2Buffer {
     } plane_info[VIDEO_MAX_PLANES];
 
     int num_planes;
+
+    /* for frames that are passed on without copying, see ff_v4l2_drm_format() */
+    AVDRMFrameDescriptor drm_desc;
 
     /* the v4l2_buffer buf.m.planes pointer uses the planes[] mem */
     struct v4l2_buffer buf;
@@ -130,5 +134,12 @@ int ff_v4l2_buffer_initialize(V4L2Buffer* avbuf, int index);
  */
 int ff_v4l2_buffer_enqueue(V4L2Buffer* avbuf);
 
+
+/**
+ * Finds the DRM format that buffers of a pixel format can be exported as
+ *
+ * @returns the DRM fourcc, 0 if there is none
+ */
+uint32_t ff_v4l2_drm_format(enum AVPixelFormat pix_fmt);
 
 #endif // AVCODEC_V4L2_BUFFERS_H

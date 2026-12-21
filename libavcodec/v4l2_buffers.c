@@ -28,6 +28,10 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
+#include "config.h"
+#if CONFIG_LIBDRM
+#include <drm_fourcc.h>
+#endif
 #include "libavcodec/avcodec.h"
 #include "libavutil/attributes.h"
 #include "libavutil/imgutils.h"
@@ -508,6 +512,89 @@ static int v4l2_buffer_swframe_to_planes(const AVFrame *frame, V4L2Buffer *out)
     return 0;
 }
 
+uint32_t ff_v4l2_drm_format(enum AVPixelFormat pix_fmt)
+{
+#if CONFIG_LIBDRM
+    switch (pix_fmt) {
+    case AV_PIX_FMT_NV12:   return DRM_FORMAT_NV12;
+    case AV_PIX_FMT_NV21:   return DRM_FORMAT_NV21;
+    case AV_PIX_FMT_P010LE: return DRM_FORMAT_P010;
+    default:
+        break;
+    }
+#endif
+    return 0;
+}
+
+static int v4l2_buffer_export(V4L2Buffer *avbuf)
+{
+    V4L2Context *ctx = avbuf->context;
+    AVDRMFrameDescriptor *desc = &avbuf->drm_desc;
+    AVDRMLayerDescriptor *layer = &desc->layers[0];
+    int i;
+
+    layer->format = ff_v4l2_drm_format(ctx->av_pix_fmt);
+    if (!layer->format || avbuf->num_planes > 2)
+        return AVERROR(ENOSYS);
+
+    for (i = 0; i < avbuf->num_planes; i++) {
+        struct v4l2_exportbuffer exp = {
+            .type  = ctx->type,
+            .index = avbuf->buf.index,
+            .plane = i,
+            .flags = O_RDONLY | O_CLOEXEC,
+        };
+
+        if (ioctl(buf_to_m2mctx(avbuf)->fd, VIDIOC_EXPBUF, &exp) < 0)
+            return AVERROR(errno);
+
+        desc->objects[i].fd   = exp.fd;
+        desc->objects[i].size = avbuf->plane_info[i].length;
+        /* DRM_FORMAT_MOD_LINEAR */
+        desc->objects[i].format_modifier = 0;
+        desc->nb_objects++;
+    }
+
+    desc->nb_layers  = 1;
+    layer->nb_planes = 2;
+    layer->planes[0].pitch = avbuf->plane_info[0].bytesperline;
+    if (avbuf->num_planes > 1) {
+        layer->planes[1].object_index = 1;
+        layer->planes[1].pitch = avbuf->plane_info[1].bytesperline;
+    } else {
+        layer->planes[1].offset = (ptrdiff_t)avbuf->plane_info[0].bytesperline *
+            (V4L2_TYPE_IS_MULTIPLANAR(ctx->type) ? ctx->format.fmt.pix_mp.height :
+                                                   ctx->format.fmt.pix.height);
+        layer->planes[1].pitch = avbuf->plane_info[0].bytesperline;
+    }
+
+    return 0;
+}
+
+static int v4l2_buffer_buf_to_drmframe(AVFrame *frame, V4L2Buffer *avbuf)
+{
+    int ret;
+
+    frame->hw_frames_ctx = av_buffer_ref(buf_to_m2mctx(avbuf)->frames_ref);
+    if (!frame->hw_frames_ctx)
+        return AVERROR(ENOMEM);
+
+    /* the buffer goes back to the driver when this is released */
+    frame->buf[0] = av_buffer_create((uint8_t *)&avbuf->drm_desc, sizeof(avbuf->drm_desc),
+                                     v4l2_free_buffer, avbuf, AV_BUFFER_FLAG_READONLY);
+    if (!frame->buf[0])
+        return AVERROR(ENOMEM);
+
+    ret = v4l2_buf_increase_ref(avbuf);
+    if (ret)
+        return ret;
+
+    frame->data[0] = (uint8_t *)&avbuf->drm_desc;
+    frame->format  = AV_PIX_FMT_DRM_PRIME;
+
+    return 0;
+}
+
 static int v4l2_buffer_swframe_to_buf(const AVFrame *frame, V4L2Buffer *out)
 {
     struct v4l2_format fmt = out->context->format;
@@ -580,7 +667,10 @@ int ff_v4l2_buffer_buf_to_avframe(AVFrame *frame, V4L2Buffer *avbuf)
     av_frame_unref(frame);
 
     /* 1. get references to the actual data */
-    ret = v4l2_buffer_buf_to_swframe(frame, avbuf);
+    if (buf_to_m2mctx(avbuf)->frames_ref)
+        ret = v4l2_buffer_buf_to_drmframe(frame, avbuf);
+    else
+        ret = v4l2_buffer_buf_to_swframe(frame, avbuf);
     if (ret)
         return ret;
 
@@ -704,6 +794,12 @@ int ff_v4l2_buffer_initialize(V4L2Buffer* avbuf, int index)
 
     if (V4L2_TYPE_IS_OUTPUT(ctx->type))
         return 0;
+
+    if (buf_to_m2mctx(avbuf)->frames_ref) {
+        ret = v4l2_buffer_export(avbuf);
+        if (ret < 0)
+            return ret;
+    }
 
     if (V4L2_TYPE_IS_MULTIPLANAR(ctx->type)) {
         avbuf->buf.m.planes = avbuf->planes;

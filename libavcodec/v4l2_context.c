@@ -459,6 +459,9 @@ static int v4l2_release_buffers(V4L2Context* ctx)
                 if (munmap(p->mm_addr, p->length) < 0)
                     av_log(logger(ctx), AV_LOG_ERROR, "%s unmap plane (%s))\n", ctx->name, av_err2str(AVERROR(errno)));
         }
+
+        for (j = 0; j < buffer->drm_desc.nb_objects; j++)
+            close(buffer->drm_desc.objects[j].fd);
     }
 
     return ioctl(ctx_to_m2mctx(ctx)->fd, VIDIOC_REQBUFS, &req);
@@ -731,7 +734,7 @@ int ff_v4l2_context_init(V4L2Context* ctx)
     req.type = ctx->type;
 #ifdef V4L2_MEMORY_FLAG_NON_COHERENT
     /* these are read by the CPU, the driver ignores it if it cannot */
-    if (!V4L2_TYPE_IS_OUTPUT(ctx->type))
+    if (!V4L2_TYPE_IS_OUTPUT(ctx->type) && !s->frames_ref)
         req.flags = V4L2_MEMORY_FLAG_NON_COHERENT;
 #endif
     ret = ioctl(s->fd, VIDIOC_REQBUFS, &req);

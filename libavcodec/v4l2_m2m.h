@@ -64,6 +64,10 @@ typedef struct V4L2m2mContext {
     /* Reference to self; only valid while codec is active. */
     struct V4L2m2mContext *self_ref;
 
+    /* set if frames are passed on as DRM PRIME instead of being mapped */
+    AVBufferRef *device_ref;
+    AVBufferRef *frames_ref;
+
     /* reference back to V4L2m2mPriv */
     void *priv;
 } V4L2m2mContext;
