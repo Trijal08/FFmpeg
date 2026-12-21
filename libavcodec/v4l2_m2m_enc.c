@@ -465,6 +465,8 @@ static av_cold int v4l2_encode_extradata(AVCodecContext *avctx)
     probe->color_trc = avctx->color_trc;
     probe->colorspace = avctx->colorspace;
     probe->flags = avctx->flags & ~AV_CODEC_FLAG_GLOBAL_HEADER;
+    /* One frame goes through: fewer buffers to set up and tear down */
+    av_opt_set_int(probe->priv_data, "num_output_buffers", 2, 0);
     ret = avcodec_open2(probe, avctx->codec, NULL);
     if (ret < 0)
         goto out;
@@ -595,10 +597,18 @@ static av_cold int v4l2_encode_close(AVCodecContext *avctx)
 #define OFFSET(x) offsetof(V4L2m2mPriv, x)
 #define FLAGS AV_OPT_FLAG_VIDEO_PARAM | AV_OPT_FLAG_ENCODING_PARAM
 
+/*
+ * Each input buffer holds a whole raw frame, 12 MiB at 4K, where a decoder's
+ * hold compressed data: a few are enough to keep the device busy, and each
+ * more is memory to allocate and map before the first frame. Packets keep
+ * their capture buffer until the caller frees them, often after muxing them,
+ * so keep enough of those that the device still has one to write to.
+ */
 #define V4L_M2M_CAPTURE_OPTS \
-    V4L_M2M_DEFAULT_OPTS,\
+    { "num_output_buffers", "Number of buffers in the output context", \
+        OFFSET(num_output_buffers), AV_OPT_TYPE_INT, {.i64 = 6 }, 2, INT_MAX, FLAGS }, \
     { "num_capture_buffers", "Number of buffers in the capture context", \
-        OFFSET(num_capture_buffers), AV_OPT_TYPE_INT, {.i64 = 4 }, 4, INT_MAX, FLAGS }
+        OFFSET(num_capture_buffers), AV_OPT_TYPE_INT, {.i64 = 8 }, 4, INT_MAX, FLAGS }
 
 static const AVOption mpeg4_options[] = {
     V4L_M2M_CAPTURE_OPTS,
