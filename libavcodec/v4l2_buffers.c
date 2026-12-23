@@ -772,15 +772,26 @@ int ff_v4l2_buffer_buf_to_avframe(AVFrame *frame, V4L2Buffer *avbuf)
 
 int ff_v4l2_buffer_buf_to_avpkt(AVPacket *pkt, V4L2Buffer *avbuf)
 {
-    int ret;
+    AVBufferRef *buf;
+    int size, ret;
 
     av_packet_unref(pkt);
-    ret = v4l2_buf_to_bufref(avbuf, 0, &pkt->buf);
+    ret = v4l2_buf_to_bufref(avbuf, 0, &buf);
     if (ret)
         return ret;
 
-    pkt->size = V4L2_TYPE_IS_MULTIPLANAR(avbuf->buf.type) ? avbuf->buf.m.planes[0].bytesused : avbuf->buf.bytesused;
-    pkt->data = pkt->buf->data;
+    /*
+     * Copy the packet, and let the device have its buffer back at once: a
+     * muxer keeps packets for as long as it waits for those of its other
+     * streams, and an encoder with no buffer to write to stops.
+     */
+    size = V4L2_TYPE_IS_MULTIPLANAR(avbuf->buf.type) ? avbuf->buf.m.planes[0].bytesused : avbuf->buf.bytesused;
+    ret = av_new_packet(pkt, size);
+    if (ret < 0) {
+        av_buffer_unref(&buf);
+        return ret;
+    }
+    memcpy(pkt->data, buf->data, size);
 
     if (avbuf->buf.flags & V4L2_BUF_FLAG_KEYFRAME)
         pkt->flags |= AV_PKT_FLAG_KEY;
@@ -791,6 +802,9 @@ int ff_v4l2_buffer_buf_to_avpkt(AVPacket *pkt, V4L2Buffer *avbuf)
     }
 
     pkt->dts = pkt->pts = v4l2_get_pts(avbuf);
+
+    /* The device may fill the buffer again from here on */
+    av_buffer_unref(&buf);
 
     return 0;
 }
